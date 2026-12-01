@@ -156,10 +156,6 @@ namespace {
     constexpr std::chrono::microseconds kScanBudget { 900 };
     constexpr size_t kTimeCheckEvery = 128;
 
-    // The uneven-pixel frame has many small pieces, so only the cobwebs this close (in blocks), and at most this many,
-    // get it. Further away the flat frame looks the same.
-    constexpr float kPatternRange = 6.f;
-    constexpr int kPatternMax = 48;
     constexpr float kLiteThickness = 1.f / 64.f; // The Lite frame: the width of one pixel of a 64x64 texture.
 
     // Packets that mean a block (or a whole chunk) changed: UpdateBlock 21, LevelChunk 58, UpdateBlockSynced 110,
@@ -185,6 +181,9 @@ CobwebOutline::CobwebOutline()
                      FloatValue(0.15f), FloatValue(0.005f));
     addSetting("webPattern", LocalizeString::get("client.module.cobwebOutline.webPattern.name"),
                LocalizeString::get("client.module.cobwebOutline.webPattern.desc"), webPattern);
+    addSliderSetting("patternDistance", LocalizeString::get("client.module.cobwebOutline.patternDistance.name"),
+                     LocalizeString::get("client.module.cobwebOutline.patternDistance.desc"), patternDistance,
+                     FloatValue(2.f), FloatValue(32.f), FloatValue(1.f), "webPattern"_istrue);
     addSliderSetting("range", LocalizeString::get("client.module.cobwebOutline.range.name"),
                      LocalizeString::get("client.module.cobwebOutline.range.desc"), range, FloatValue(2.f),
                      FloatValue(24.f), FloatValue(1.f));
@@ -420,18 +419,20 @@ void CobwebOutline::onRenderLevel(RenderLevelEvent& event) {
         fineColors = shadedColorsOf(fineQuads);
     }
 
+    // Cobwebs further than Pattern Distance get the flat frame (the pattern has about 10 times more pieces). With the
+    // default, every cobweb in range has the pattern, so they all look the same.
+    const float patternDist = std::get<FloatValue>(patternDistance).value;
+    const float patternDistSq = patternDist * patternDist;
     const Vec3 eye = ci->getLocalPlayer()->getPos();
-    int fineUsed = 0;
     for (uint32_t i : visible) {
         const BlockPos& bp = webs[i];
         const uint8_t mask = faceMask[i];
         const Vec3 origin { static_cast<float>(bp.x), static_cast<float>(bp.y), static_cast<float>(bp.z) };
 
         bool fine = false;
-        if (patterned && fineUsed < kPatternMax) {
+        if (patterned) {
             const float dx = bp.x + 0.5f - eye.x, dy = bp.y + 0.5f - eye.y, dz = bp.z + 0.5f - eye.z;
-            fine = dx * dx + dy * dy + dz * dz <= kPatternRange * kPatternRange;
-            if (fine) ++fineUsed;
+            fine = dx * dx + dy * dy + dz * dz <= patternDistSq;
         }
         auto const& quads = fine ? fineQuads : flatQuads;
         auto const& colors = fine ? fineColors : flatColors;

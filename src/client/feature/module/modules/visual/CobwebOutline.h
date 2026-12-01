@@ -35,7 +35,8 @@ private:
     EnumData style;
     ValueType outlineColor = ColorValue(0.89f, 0.91f, 0.91f, 1.f);
     ValueType thickness = FloatValue(0.0625f); // In blocks. 1/16, like the Java pack.
-    ValueType webPattern = BoolValue(true);     // Java Frame: the pack's uneven white/grey pixels on close cobwebs.
+    ValueType webPattern = BoolValue(true);     // Java Frame: the pack's uneven white/grey pixels.
+    ValueType patternDistance = FloatValue(32.f); // Cobwebs further than this (in blocks) get the flat frame instead.
     ValueType range = FloatValue(12.f);
     ValueType maxOutlines = FloatValue(300.f); // Only this many cobwebs (the nearest) are drawn.
     ValueType onlyInView = BoolValue(true);    // Skip the cobwebs that are behind you or off to the side.
