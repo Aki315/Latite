@@ -92,7 +92,7 @@ namespace {
 
     // The same frame as frameQuads, but cut into the pack's uneven pixels: along each edge, runs of equal pixels become
     // one strip. The border is `t` wide; along the edge the 16 pixels are spread over the full length. Many more pieces
-    // than the flat frame (about 40 per face), so it is only used for cobwebs close to you.
+    // than the flat frame (about 40 per face), so Web Pattern can be turned off if it costs FPS.
     std::vector<ShadedQuad> patternFrameQuads(float t) {
         constexpr float out = 0.002f;
         std::vector<ShadedQuad> quads;
@@ -189,9 +189,6 @@ CobwebOutline::CobwebOutline()
                      FloatValue(0.15f), FloatValue(0.005f));
     addSetting("webPattern", LocalizeString::get("client.module.cobwebOutline.webPattern.name"),
                LocalizeString::get("client.module.cobwebOutline.webPattern.desc"), webPattern);
-    addSliderSetting("patternDistance", LocalizeString::get("client.module.cobwebOutline.patternDistance.name"),
-                     LocalizeString::get("client.module.cobwebOutline.patternDistance.desc"), patternDistance,
-                     FloatValue(2.f), FloatValue(32.f), FloatValue(1.f), "webPattern"_istrue);
     addSliderSetting("range", LocalizeString::get("client.module.cobwebOutline.range.name"),
                      LocalizeString::get("client.module.cobwebOutline.range.desc"), range, FloatValue(2.f),
                      FloatValue(24.f), FloatValue(1.f));
@@ -401,7 +398,7 @@ void CobwebOutline::onRenderLevel(RenderLevelEvent& event) {
     // The frame styles: a solid frame on every face of every cobweb, lit like the faces of a block. This uses the same
     // material as the thin lines (not the see-through overlay, which blends with whatever is behind it and made the
     // frame look green on grass and brown on dirt).
-    //   Java Frame: Thickness wide; close cobwebs get the pack's uneven white/grey pixels (Web Pattern), the rest one color.
+    //   Java Frame: Thickness wide, with the pack's uneven white/grey pixels (Web Pattern) or one flat color.
     //   Lite: a clean thin frame, one pixel of a 64x64 texture wide.
     auto dc = MCDrawUtil3D(ci->levelRenderer, SDK::ScreenContext::instance3d,
                            SDK::MaterialPtr::getSelectionBoxMaterial());
@@ -427,23 +424,13 @@ void CobwebOutline::onRenderLevel(RenderLevelEvent& event) {
         fineColors = shadedColorsOf(fineQuads);
     }
 
-    // Cobwebs further than Pattern Distance get the flat frame (the pattern has about 10 times more pieces). With the
-    // default, every cobweb in range has the pattern, so they all look the same.
-    const float patternDist = std::get<FloatValue>(patternDistance).value;
-    const float patternDistSq = patternDist * patternDist;
-    const Vec3 eye = ci->getLocalPlayer()->getPos();
     for (uint32_t i : visible) {
         const BlockPos& bp = webs[i];
         const uint8_t mask = faceMask[i];
         const Vec3 origin { static_cast<float>(bp.x), static_cast<float>(bp.y), static_cast<float>(bp.z) };
 
-        bool fine = false;
-        if (patterned) {
-            const float dx = bp.x + 0.5f - eye.x, dy = bp.y + 0.5f - eye.y, dz = bp.z + 0.5f - eye.z;
-            fine = dx * dx + dy * dy + dz * dz <= patternDistSq;
-        }
-        auto const& quads = fine ? fineQuads : flatQuads;
-        auto const& colors = fine ? fineColors : flatColors;
+        auto const& quads = patterned ? fineQuads : flatQuads;
+        auto const& colors = patterned ? fineColors : flatColors;
         for (size_t f = 0; f < quads.size(); ++f) {
             auto const& face = quads[f];
             if (!(mask & (1 << face.face))) continue;
