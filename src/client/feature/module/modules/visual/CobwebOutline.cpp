@@ -23,6 +23,7 @@ namespace {
         Quad quad;
         float shade; // How bright the face is, the way the game lights the faces of a block.
         int face;    // axis * 2 + side, the bit in a cobweb's face mask.
+        float bright = 1.f; // Extra brightness of this piece (the uneven pixels of the Java pack's frame), 1 = none.
     };
 
     // The frame the Java pack puts on every face of the block: on each of the six faces, a border of width t made of
@@ -61,6 +62,88 @@ namespace {
         return quads;
     }
 
+    // The pixels of the Java pack's outline.png (16x16, only the border has any): 1 = white, 2 = light grey, 3 = darker
+    // grey. The pack's frame is not one flat color, it is these uneven pixels, which is what makes it look like thread.
+    constexpr uint8_t kPackPixels[16][16] = {
+        { 3, 3, 2, 3, 2, 1, 2, 1, 1, 2, 2, 3, 3, 2, 3, 3 },
+        { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 },
+        { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+        { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 },
+        { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 },
+        { 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+        { 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 },
+        { 3, 3, 2, 1, 2, 1, 1, 1, 1, 1, 2, 2, 2, 3, 2, 3 },
+    };
+    // How bright each shade is next to the middle grey (228, 233, 233) the default Outline Color is made from:
+    // white is 255/228, light grey 1, darker grey 196/228.
+    constexpr float kShadeBright[4] = { 0.f, 1.118f, 1.f, 0.86f };
+
+    // The same frame as frameQuads, but cut into the pack's uneven pixels: along each edge, runs of equal pixels become
+    // one strip. The border is `t` wide; along the edge the 16 pixels are spread over the full length. Many more pieces
+    // than the flat frame (about 40 per face), so it is only used for cobwebs close to you.
+    std::vector<ShadedQuad> patternFrameQuads(float t) {
+        constexpr float out = 0.002f;
+        std::vector<ShadedQuad> quads;
+        quads.reserve(6 * 40);
+
+        for (int axis = 0; axis < 3; ++axis) {
+            for (int side = 0; side < 2; ++side) {
+                const float plane = side == 0 ? -out : 1.f + out;
+                const float shade = axis == 1 ? (side == 1 ? 1.f : 0.5f) : (axis == 0 ? 0.6f : 0.8f);
+                auto point = [&](float u, float v) {
+                    switch (axis) {
+                    case 0: return Vec3 { plane, u, v };
+                    case 1: return Vec3 { u, plane, v };
+                    default: return Vec3 { u, v, plane };
+                    }
+                };
+                const int faceId = axis * 2 + side;
+                auto strip = [&](float u0, float v0, float u1, float v1, uint8_t pixel) {
+                    quads.push_back({ { point(u0, v0), point(u1, v0), point(u1, v1), point(u0, v1) }, shade, faceId,
+                                      kShadeBright[pixel] });
+                };
+
+                // Top and bottom edges: a full row of 16 pixels each (picture row 0 is the top, row 15 the bottom).
+                for (int edge = 0; edge < 2; ++edge) {
+                    const int row = edge == 0 ? 15 : 0;
+                    const float v0 = edge == 0 ? 0.f : 1.f - t;
+                    const float v1 = edge == 0 ? t : 1.f;
+                    int start = 0;
+                    while (start < 16) {
+                        int end = start + 1;
+                        while (end < 16 && kPackPixels[row][end] == kPackPixels[row][start]) ++end;
+                        strip(start / 16.f, v0, end / 16.f, v1, kPackPixels[row][start]);
+                        start = end;
+                    }
+                }
+                // Left and right edges: the 14 pixels between the corners, spread over the space between the two strips.
+                for (int edge = 0; edge < 2; ++edge) {
+                    const int col = edge == 0 ? 0 : 15;
+                    const float u0 = edge == 0 ? 0.f : 1.f - t;
+                    const float u1 = edge == 0 ? t : 1.f;
+                    int start = 1;
+                    while (start < 15) {
+                        int end = start + 1;
+                        while (end < 15 && kPackPixels[end][col] == kPackPixels[start][col]) ++end;
+                        const float vLow = t + (14 - (end - 1)) / 14.f * (1.f - 2.f * t);
+                        const float vHigh = t + (14 - (start - 1)) / 14.f * (1.f - 2.f * t);
+                        strip(u0, vLow, u1, vHigh, kPackPixels[start][col]);
+                        start = end;
+                    }
+                }
+            }
+        }
+        return quads;
+    }
+
     // A web's position as one number, for looking up whether a neighbour is a web too. x and z within +-33 million,
     // y within -1024..3071.
     uint64_t keyOf(int x, int y, int z) {
@@ -72,6 +155,12 @@ namespace {
     // time, not a block count, so a slow computer doesn't stutter and a fast one finishes in fewer frames.
     constexpr std::chrono::microseconds kScanBudget { 900 };
     constexpr size_t kTimeCheckEvery = 128;
+
+    // The uneven-pixel frame has many small pieces, so only the cobwebs this close (in blocks), and at most this many,
+    // get it. Further away the flat frame looks the same.
+    constexpr float kPatternRange = 6.f;
+    constexpr int kPatternMax = 48;
+    constexpr float kLiteThickness = 1.f / 64.f; // The Lite frame: the width of one pixel of a 64x64 texture.
 
     // Packets that mean a block (or a whole chunk) changed: UpdateBlock 21, LevelChunk 58, UpdateBlockSynced 110,
     // UpdateSubChunkBlocks 172. Any of them only asks for an early search, so a wrong id costs one extra search.
@@ -85,6 +174,8 @@ CobwebOutline::CobwebOutline()
                              LocalizeString::get("client.module.cobwebOutline.style.frame.desc")));
     style.addEntry(EnumEntry(StyleLines, LocalizeString::get("client.module.cobwebOutline.style.lines.name"),
                              LocalizeString::get("client.module.cobwebOutline.style.lines.desc")));
+    style.addEntry(EnumEntry(StyleLite, LocalizeString::get("client.module.cobwebOutline.style.lite.name"),
+                             LocalizeString::get("client.module.cobwebOutline.style.lite.desc")));
     addEnumSetting("style", LocalizeString::get("client.module.cobwebOutline.style.name"),
                    LocalizeString::get("client.module.cobwebOutline.style.desc"), style);
     addSetting("outlineColor", LocalizeString::get("client.module.cobwebOutline.outlineColor.name"),
@@ -92,6 +183,8 @@ CobwebOutline::CobwebOutline()
     addSliderSetting("thickness", LocalizeString::get("client.module.cobwebOutline.thickness.name"),
                      LocalizeString::get("client.module.cobwebOutline.thickness.desc"), thickness, FloatValue(0.02f),
                      FloatValue(0.15f), FloatValue(0.005f));
+    addSetting("webPattern", LocalizeString::get("client.module.cobwebOutline.webPattern.name"),
+               LocalizeString::get("client.module.cobwebOutline.webPattern.desc"), webPattern);
     addSliderSetting("range", LocalizeString::get("client.module.cobwebOutline.range.name"),
                      LocalizeString::get("client.module.cobwebOutline.range.desc"), range, FloatValue(2.f),
                      FloatValue(24.f), FloatValue(1.f));
@@ -298,26 +391,55 @@ void CobwebOutline::onRenderLevel(RenderLevelEvent& event) {
         return;
     }
 
-    // The Java look: a solid frame on every face of every cobweb, lit like the faces of a block. This uses the same
+    // The frame styles: a solid frame on every face of every cobweb, lit like the faces of a block. This uses the same
     // material as the thin lines (not the see-through overlay, which blends with whatever is behind it and made the
     // frame look green on grass and brown on dirt).
+    //   Java Frame: Thickness wide; close cobwebs get the pack's uneven white/grey pixels (Web Pattern), the rest one color.
+    //   Lite: a clean thin frame, one pixel of a 64x64 texture wide.
     auto dc = MCDrawUtil3D(ci->levelRenderer, SDK::ScreenContext::instance3d,
                            SDK::MaterialPtr::getSelectionBoxMaterial());
-    const auto quads = frameQuads(std::get<FloatValue>(thickness).value);
-    std::vector<d2d::Color> shadedColors;
-    shadedColors.reserve(quads.size());
-    for (auto const& face : quads) {
-        shadedColors.emplace_back(color.r * face.shade, color.g * face.shade, color.b * face.shade, color.a);
+    const bool lite = style.getSelectedKey() == StyleLite;
+    const float width = lite ? kLiteThickness : std::get<FloatValue>(thickness).value;
+    const bool patterned = !lite && std::get<BoolValue>(webPattern);
+
+    auto shadedColorsOf = [&](std::vector<ShadedQuad> const& quads) {
+        std::vector<d2d::Color> out;
+        out.reserve(quads.size());
+        for (auto const& face : quads) {
+            const float k = face.shade * face.bright;
+            out.emplace_back(std::min(1.f, color.r * k), std::min(1.f, color.g * k), std::min(1.f, color.b * k), color.a);
+        }
+        return out;
+    };
+    const auto flatQuads = frameQuads(width);
+    const auto flatColors = shadedColorsOf(flatQuads);
+    std::vector<ShadedQuad> fineQuads;
+    std::vector<d2d::Color> fineColors;
+    if (patterned) {
+        fineQuads = patternFrameQuads(width);
+        fineColors = shadedColorsOf(fineQuads);
     }
+
+    const Vec3 eye = ci->getLocalPlayer()->getPos();
+    int fineUsed = 0;
     for (uint32_t i : visible) {
         const BlockPos& bp = webs[i];
         const uint8_t mask = faceMask[i];
         const Vec3 origin { static_cast<float>(bp.x), static_cast<float>(bp.y), static_cast<float>(bp.z) };
+
+        bool fine = false;
+        if (patterned && fineUsed < kPatternMax) {
+            const float dx = bp.x + 0.5f - eye.x, dy = bp.y + 0.5f - eye.y, dz = bp.z + 0.5f - eye.z;
+            fine = dx * dx + dy * dy + dz * dz <= kPatternRange * kPatternRange;
+            if (fine) ++fineUsed;
+        }
+        auto const& quads = fine ? fineQuads : flatQuads;
+        auto const& colors = fine ? fineColors : flatColors;
         for (size_t f = 0; f < quads.size(); ++f) {
             auto const& face = quads[f];
             if (!(mask & (1 << face.face))) continue;
             auto const& q = face.quad;
-            dc.fillQuad(origin + q[0], origin + q[1], origin + q[2], origin + q[3], shadedColors[f]);
+            dc.fillQuad(origin + q[0], origin + q[1], origin + q[2], origin + q[3], colors[f]);
         }
     }
     dc.flush();

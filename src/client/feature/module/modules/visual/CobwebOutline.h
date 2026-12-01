@@ -24,6 +24,7 @@ public:
 private:
     static constexpr int StyleFrame = 0; // The Java look: a frame on each of the six faces.
     static constexpr int StyleLines = 1; // Thin lines along the edges of the block.
+    static constexpr int StyleLite = 2;  // A clean, very thin frame on each of the six faces.
 
     // The world is searched a slice at a time (a few thousand blocks per frame) instead of all at once, so a large range
     // never causes a stutter, and the result only replaces the old list when the whole search is done.
@@ -34,6 +35,7 @@ private:
     EnumData style;
     ValueType outlineColor = ColorValue(0.89f, 0.91f, 0.91f, 1.f);
     ValueType thickness = FloatValue(0.0625f); // In blocks. 1/16, like the Java pack.
+    ValueType webPattern = BoolValue(true);     // Java Frame: the pack's uneven white/grey pixels on close cobwebs.
     ValueType range = FloatValue(12.f);
     ValueType maxOutlines = FloatValue(300.f); // Only this many cobwebs (the nearest) are drawn.
     ValueType onlyInView = BoolValue(true);    // Skip the cobwebs that are behind you or off to the side.
