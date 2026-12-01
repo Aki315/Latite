@@ -43,6 +43,10 @@ namespace {
                 // A point on this face. u and v run along the face: for the x faces (y, z), for the y faces (x, z) and
                 // for the z faces (x, y).
                 auto point = [&](float u, float v) {
+                    // Stretch each face by `out` on every side, so the frames of two faces meet exactly along the edge of
+                    // the block. Without it the faces (which sit `out` outside the block) leave a hairline gap there.
+                    u = u * (1.f + 2.f * out) - out;
+                    v = v * (1.f + 2.f * out) - out;
                     switch (axis) {
                     case 0: return Vec3 { plane, u, v };
                     case 1: return Vec3 { u, plane, v };
@@ -99,6 +103,10 @@ namespace {
                 const float plane = side == 0 ? -out : 1.f + out;
                 const float shade = axis == 1 ? (side == 1 ? 1.f : 0.5f) : (axis == 0 ? 0.6f : 0.8f);
                 auto point = [&](float u, float v) {
+                    // Stretch each face by `out` on every side, so the frames of two faces meet exactly along the edge of
+                    // the block. Without it the faces (which sit `out` outside the block) leave a hairline gap there.
+                    u = u * (1.f + 2.f * out) - out;
+                    v = v * (1.f + 2.f * out) - out;
                     switch (axis) {
                     case 0: return Vec3 { plane, u, v };
                     case 1: return Vec3 { u, plane, v };
