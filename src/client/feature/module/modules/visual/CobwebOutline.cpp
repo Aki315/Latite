@@ -265,7 +265,14 @@ void CobwebOutline::stepScan() {
         if (cached == isWebCache.end()) {
             cached = isWebCache.emplace(legacy, legacy->namespacedId.getString() == "minecraft:web").first;
         }
-        if (cached->second) building.push_back(bp);
+        // A web is confirmed by name, in case the cached answer is for a block type that has since moved.
+        if (cached->second) {
+            if (legacy->namespacedId.getString() == "minecraft:web") {
+                building.push_back(bp);
+            } else {
+                isWebCache.clear();
+            }
+        }
     }
 
     if (scanIndex >= total) finishScan();
@@ -355,6 +362,26 @@ void CobwebOutline::onRenderLevel(RenderLevelEvent& event) {
     }
 
     const int radius = static_cast<int>(std::get<FloatValue>(range).value);
+
+    // New world or server: the old block type addresses may now belong to other blocks (for example sandstone).
+    {
+        const void* region = ci->getRegion();
+        const void* player = ci->getLocalPlayer();
+        const auto now = std::chrono::steady_clock::now();
+        const bool worldChanged = region != cacheRegion || player != cachePlayer;
+        if (worldChanged || now - cacheCleared > std::chrono::seconds(5)) {
+            isWebCache.clear();
+            cacheRegion = region;
+            cachePlayer = player;
+            cacheCleared = now;
+            if (worldChanged) {
+                webs.clear();
+                faceMask.clear();
+                hasScanned = false;
+                scanning = false;
+            }
+        }
+    }
 
     // Start a new search when none is running and it is time: you moved a block from where the last one was centered, the
     // range changed, a block changed, or a quarter of a second has passed. Searches are at least 50 ms apart.

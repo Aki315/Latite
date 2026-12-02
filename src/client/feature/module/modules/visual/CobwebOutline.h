@@ -63,5 +63,10 @@ private:
     std::vector<BlockPos> building;
 
     // Whether a block type is a cobweb, so the name is only compared once per block type.
+    // The block types are looked up by address, and the game builds new block types when you join a world or server, so
+    // the list is emptied whenever the world changes and every few seconds, and a cobweb is checked by name once more.
     std::unordered_map<const void*, bool> isWebCache;
+    const void* cacheRegion = nullptr;
+    const void* cachePlayer = nullptr;
+    std::chrono::steady_clock::time_point cacheCleared {};
 };
