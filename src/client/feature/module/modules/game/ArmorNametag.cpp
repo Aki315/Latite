@@ -2,9 +2,15 @@
 #include "ArmorNametag.h"
 
 #include "client/event/events/AttackEvent.h"
+#include "client/event/events/RenderLayerEvent.h"
 #include "client/event/events/UpdateEvent.h"
 #include "mc/Addresses.h"
 #include "mc/common/client/game/ClientInstance.h"
+#include "mc/common/client/game/FontRepository.h"
+#include "mc/common/client/gui/controls/UIControl.h"
+#include "mc/common/client/gui/controls/VisualTree.h"
+#include "util/DrawContext.h"
+#include "util/WorldToScreen.h"
 #include "mc/common/network/packet/ActorEventPacket.h"
 #include "mc/common/network/Packet.h"
 #include "mc/common/world/Minecraft.h"
@@ -23,12 +29,14 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace {
 using namespace ArmorNametagDetail;
 
 enum class DisplayMode : int { Percentage = 0, Points = 1 };
 enum class DurabilitySource : int { Actual = 0, Estimated = 1 };
+enum class LabelStyle : int { Icons = 0, Letters = 1 };
 
 // "\302\247" is the UTF-8 encoding of the section sign. Octal escapes stop after
 // three digits, so a color code can follow directly without splitting the literal.
@@ -106,6 +114,26 @@ std::string makeArmorLine(ArmorSnapshot const& armor, SlotLosses const& losses, 
     return text;
 }
 
+d2d::Color percentColor(int percent) {
+    if (percent >= kGreenAtOrAbove) return d2d::Color::RGB(85, 255, 85);
+    if (percent >= kYellowAtOrAbove) return d2d::Color::RGB(255, 255, 85);
+    return d2d::Color::RGB(255, 85, 85);
+}
+
+// The part of the shown number that is only a guess: the estimate minus what the server last synced, per slot.
+SlotLosses estimatedLosses(ArmorEstimate::Trackers& trackers, SDK::Actor* actor, ArmorSnapshot const& armor) {
+    SlotLosses losses{};
+    if (auto const* tracker = trackers.find(actor->getRuntimeID())) {
+        for (int slot = 0; slot < kSlotCount; ++slot) {
+            const int guess = tracker->estimatedDamage(slot);
+            if (guess < 0 || !armor[slot]) continue;
+            const int serverDamage = armor[slot]->maxDamage - armor[slot]->remaining;
+            losses[slot] = std::max(0, guess - serverDamage);
+        }
+    }
+    return losses;
+}
+
 // Removes only this module's line, preserving other module-owned nametag lines.
 std::string stripArmorLine(std::string_view tag) {
     const auto marker = tag.find(kArmorMarker);
@@ -146,6 +174,26 @@ ArmorNametag::ArmorNametag()
     addEnumSetting("displayMode", LocalizeString::get("client.module.armorNametag.displayMode.name"),
                    LocalizeString::get("client.module.armorNametag.displayMode.desc"), durabilityDisplayMode);
 
+    slotLabelStyle.addEntry({static_cast<int>(LabelStyle::Icons),
+                             LocalizeString::get("client.module.armorNametag.labelStyle.icons.name"),
+                             LocalizeString::get("client.module.armorNametag.labelStyle.icons.desc")});
+    slotLabelStyle.addEntry({static_cast<int>(LabelStyle::Letters),
+                             LocalizeString::get("client.module.armorNametag.labelStyle.letters.name"),
+                             LocalizeString::get("client.module.armorNametag.labelStyle.letters.desc")});
+    addEnumSetting("labelStyle", LocalizeString::get("client.module.armorNametag.labelStyle.name"),
+                   LocalizeString::get("client.module.armorNametag.labelStyle.desc"), slotLabelStyle);
+    addSliderSetting("iconSize", LocalizeString::get("client.module.armorNametag.iconSize.name"),
+                     LocalizeString::get("client.module.armorNametag.iconSize.desc"), iconSize, FloatValue(12.f),
+                     FloatValue(64.f), FloatValue(1.f));
+    addSliderSetting("iconTextSize", LocalizeString::get("client.module.armorNametag.iconTextSize.name"),
+                     LocalizeString::get("client.module.armorNametag.iconTextSize.desc"), iconTextSize,
+                     FloatValue(8.f), FloatValue(48.f), FloatValue(1.f));
+    addSliderSetting("iconHeight", LocalizeString::get("client.module.armorNametag.iconHeight.name"),
+                     LocalizeString::get("client.module.armorNametag.iconHeight.desc"), iconHeight, FloatValue(0.f),
+                     FloatValue(2.5f), FloatValue(0.05f));
+    addSetting("iconBackground", LocalizeString::get("client.module.armorNametag.iconBackground.name"),
+               LocalizeString::get("client.module.armorNametag.iconBackground.desc"), iconBackground);
+
     durabilitySource.addEntry({static_cast<int>(DurabilitySource::Actual),
                                LocalizeString::get("client.module.armorNametag.durabilitySource.actual.name"),
                                LocalizeString::get("client.module.armorNametag.durabilitySource.actual.desc")});
@@ -180,6 +228,7 @@ ArmorNametag::ArmorNametag()
     listen<UpdateEvent>((EventListenerFunc)&ArmorNametag::onUpdate);
     listen<PacketReceiveEvent>((EventListenerFunc)&ArmorNametag::onPacketReceive);
     listen<AttackEvent>((EventListenerFunc)&ArmorNametag::onAttack);
+    listen<RenderLayerEvent>((EventListenerFunc)&ArmorNametag::onRenderLayer);
 }
 
 void ArmorNametag::onPacketReceive(Event& evG) {
@@ -220,6 +269,7 @@ void ArmorNametag::onUpdate(Event&) {
     lastUpdate = frameNow;
 
     const auto mode = static_cast<DisplayMode>(durabilityDisplayMode.getSelectedKey());
+    const bool lettersStyle = static_cast<LabelStyle>(slotLabelStyle.getSelectedKey()) == LabelStyle::Letters;
     const bool estimating =
         static_cast<DurabilitySource>(durabilitySource.getSelectedKey()) == DurabilitySource::Estimated;
     const float maxDist = getFloatOrDefault(maxDistance, 32.f); // <= 0 means unlimited.
@@ -254,20 +304,11 @@ void ArmorNametag::onUpdate(Event&) {
         // don't leave a frozen readout on players who became invisible, and drop
         // the line once a player is farther away than the configured range.
         const bool inRange = maxDist <= 0.f || actor->getPos().distance(localPos) <= maxDist;
-        if (!baseTag.empty() && !actor->isInvisible() && inRange) {
+        // The Icons style is drawn on the screen instead (onRenderLayer), so the nametag line is left out (and an old
+        // one is removed when the style was just switched).
+        if (lettersStyle && !baseTag.empty() && !actor->isInvisible() && inRange) {
             const ArmorSnapshot armor = readArmor(actor);
-
-            SlotLosses losses{};
-            if (estimating) {
-                if (auto const* tracker = trackers.find(actor->getRuntimeID())) {
-                    for (int slot = 0; slot < kSlotCount; ++slot) {
-                        const int guess = tracker->estimatedDamage(slot);
-                        if (guess < 0 || !armor[slot]) continue;
-                        const int serverDamage = armor[slot]->maxDamage - armor[slot]->remaining;
-                        losses[slot] = std::max(0, guess - serverDamage);
-                    }
-                }
-            }
+            const SlotLosses losses = estimating ? estimatedLosses(trackers, actor, armor) : SlotLosses{};
             desiredTag += makeArmorLine(armor, losses, mode);
         }
 
@@ -275,6 +316,140 @@ void ArmorNametag::onUpdate(Event&) {
             actor->setNameTag(&desiredTag);
         }
     }
+}
+
+// Icons style: for every player in range, their armor pieces drawn above their head with the durability beside each one.
+// Items go through the game's own item drawing, like the Armor HUD, and the anchor is projected like Health Indicator.
+void ArmorNametag::onRenderLayer(Event& evG) {
+    if (static_cast<LabelStyle>(slotLabelStyle.getSelectedKey()) != LabelStyle::Icons) return;
+
+    auto& ev = reinterpret_cast<RenderLayerEvent&>(evG);
+    SDK::ScreenView* view = ev.getScreenView();
+    if (!view || !view->visualTree || !view->visualTree->rootControl || view->visualTree->rootControl->name != "hud_screen")
+        return;
+
+    auto* client = SDK::ClientInstance::get();
+    auto* localPlayer = client ? client->getLocalPlayer() : nullptr;
+    auto* level = currentLevel();
+    if (!localPlayer || !level || !client->minecraft || !client->minecraft->timer || !client->minecraftGame ||
+        !client->minecraftGame->getFontRepository() || !ev.getUIRenderContext())
+        return;
+
+    const auto mode = static_cast<DisplayMode>(durabilityDisplayMode.getSelectedKey());
+    const bool estimating =
+        static_cast<DurabilitySource>(durabilitySource.getSelectedKey()) == DurabilitySource::Estimated;
+    const float maxDist = getFloatOrDefault(maxDistance, 32.f);
+    const float baseIcon = std::clamp(getFloatOrDefault(iconSize, 26.f), 8.f, 96.f);
+    const float baseText = std::clamp(getFloatOrDefault(iconTextSize, 18.f), 6.f, 64.f);
+    const float height = getFloatOrDefault(iconHeight, 0.45f);
+    const bool background = std::get<BoolValue>(iconBackground);
+    const float alpha = client->minecraft->timer->alpha;
+    const Vec3 camPos = localPlayer->getPos();
+    const auto font = Renderer::FontSelection::PrimaryRegular;
+
+    MCDrawUtil mc{ev.getUIRenderContext(), client->minecraftGame->getFontRepository()->getMinecraftFont()};
+    mc.setImmediate(false);
+
+    struct Piece {
+        SDK::ItemStack* stack;
+        std::wstring text;
+        d2d::Color color;
+    };
+    struct Entry {
+        Vec2 screen;
+        float distance;
+        std::vector<Piece> pieces;
+    };
+    std::vector<Entry> entries;
+
+    for (SDK::Actor* actor : level->getRuntimeActorList()) {
+        if (!actor || actor == localPlayer || !actor->isPlayer() || actor->isInvisible()) continue;
+        // A deliberately hidden nametag stays hidden.
+        if (stripArmorLine(actor->getNameTag()).empty()) continue;
+
+        const Vec3 cur = actor->getPos();
+        const Vec3 old = actor->getPosOld();
+        const AABB bb = actor->getBoundingBox();
+        const Vec3 head = {(bb.lower.x + bb.higher.x) * 0.5f + (std::lerp(old.x, cur.x, alpha) - cur.x),
+                           bb.higher.y + (std::lerp(old.y, cur.y, alpha) - cur.y) + height,
+                           (bb.lower.z + bb.higher.z) * 0.5f + (std::lerp(old.z, cur.z, alpha) - cur.z)};
+        const float dx = head.x - camPos.x, dy = head.y - camPos.y, dz = head.z - camPos.z;
+        const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (maxDist > 0.f && distance > maxDist) continue;
+
+        const ArmorSnapshot armor = readArmor(actor);
+        const SlotLosses losses = estimating ? estimatedLosses(trackers, actor, armor) : SlotLosses{};
+
+        Entry entry{Vec2{}, distance, {}};
+        // Helmet first, like the letters did.
+        for (int slot = 0; slot < kSlotCount; ++slot) {
+            if (!armor[slot]) continue;
+            auto* stack = actor->getArmor(slot);
+            if (!stack) continue;
+
+            const int shown = std::clamp(armor[slot]->remaining - losses[slot], 0, armor[slot]->maxDamage);
+            const int percent = shown * 100 / armor[slot]->maxDamage;
+            std::wstring text = losses[slot] > 0 ? L"~" : L"";
+            text += mode == DisplayMode::Points ? std::to_wstring(shown) : std::to_wstring(percent) + L"%";
+            entry.pieces.push_back({stack, std::move(text), percentColor(percent)});
+        }
+        if (entry.pieces.empty()) continue;
+
+        auto screen = WorldToScreen::convert(head, true);
+        if (!screen) continue;
+        entry.screen = *screen;
+        entries.push_back(std::move(entry));
+    }
+    if (entries.empty()) return;
+
+    // Far to near, so closer players are drawn on top.
+    std::sort(entries.begin(), entries.end(), [](Entry const& a, Entry const& b) { return a.distance > b.distance; });
+
+    struct Placed {
+        SDK::ItemStack* stack;
+        Vec2 pos;
+        float size;
+    };
+    std::vector<Placed> icons;
+
+    // Backgrounds and texts first (not drawn yet), the items after them, and the texts last, so a text is above its icon.
+    for (auto const& entry : entries) {
+        const float scale = std::clamp(6.f / std::max(entry.distance, 1.f), 0.6f, 1.f);
+        const float S = baseIcon * scale;
+        const float ts = baseText * scale;
+        const float gap = 3.f * scale;
+        const float between = 8.f * scale;
+        const float pad = 4.f * scale;
+
+        std::vector<float> textWidth;
+        float total = pad * 2.f;
+        for (size_t i = 0; i < entry.pieces.size(); ++i) {
+            const float tw = mc.getTextSize(entry.pieces[i].text, font, ts).x;
+            textWidth.push_back(tw);
+            total += S + gap + tw + (i + 1 < entry.pieces.size() ? between : 0.f);
+        }
+
+        const float left = entry.screen.x - total * 0.5f;
+        const float top = entry.screen.y - S * 0.5f;
+        if (background) {
+            mc.fillRoundedRectangle(d2d::Rect(left, top - pad, left + total, top + S + pad), d2d::Color(0.f, 0.f, 0.f, 0.4f),
+                                    S * 0.25f);
+        }
+
+        float x = left + pad;
+        for (size_t i = 0; i < entry.pieces.size(); ++i) {
+            icons.push_back({entry.pieces[i].stack, Vec2{x, top}, S});
+            x += S + gap;
+            mc.drawText(d2d::Rect(x, top, x + textWidth[i] + 2.f, top + S), entry.pieces[i].text, entry.pieces[i].color, font,
+                        ts, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            x += textWidth[i] + between;
+        }
+    }
+
+    mc.flush(false);
+    // The size is the icon width in the units of the position, divided by 48 (same as Vault Predictor and WAILA).
+    for (auto const& icon : icons) mc.drawItem(icon.stack, icon.pos, icon.size / 48.f, 1.f);
+    mc.flush();
 }
 
 void ArmorNametag::onDisable() {
