@@ -24,7 +24,10 @@ using ArmorSnapshot = std::array<std::optional<ArmorDurability>, kSlotCount>;
 using SlotLosses = std::array<int, kSlotCount>;
 } // namespace ArmorNametagDetail
 
-// Appends a one-line armor durability readout beneath other players' nametags.
+// Shows other players' armor durability. Slot Label picks how:
+//  - Icons:   the client draws the real armor pieces (helmet, chestplate, leggings, boots) with their durability next to
+//             them, above the player's head. This is drawn on the screen, not part of the nametag text.
+//  - Letters: appends a one-line readout (H C L B) beneath the nametag.
 //
 // Every line this module adds starts with a unique marker (see ArmorNametag.cpp),
 // so it can find and strip its own suffix from any nametag at any time.
@@ -43,10 +46,18 @@ public:
     void onUpdate(Event& event);
     void onPacketReceive(Event& event);
     void onAttack(Event& event);
+    void onRenderLayer(Event& event);
     void onDisable() override;
 
 private:
     EnumData durabilityDisplayMode;
+    EnumData slotLabelStyle; // Icons (the armor pieces drawn by the client) or Letters (H C L B in the nametag).
+
+    // Icons style only.
+    ValueType iconSize = FloatValue(26.f);   // Width of an armor icon, in pixels at close range.
+    ValueType iconTextSize = FloatValue(18.f);
+    ValueType iconHeight = FloatValue(0.45f); // Blocks above the top of the player's head.
+    ValueType iconBackground = BoolValue(true);
     EnumData durabilitySource;
     ValueType maxDistance = FloatValue(32.f); // Blocks; 0 = unlimited.
 
