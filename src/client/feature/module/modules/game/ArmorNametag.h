@@ -47,6 +47,7 @@ public:
     void onPacketReceive(Event& event);
     void onAttack(Event& event);
     void onRenderLayer(Event& event);
+    void noteFault(const char* what);
     void onDisable() override;
 
 private:
@@ -58,6 +59,8 @@ private:
     ValueType iconTextSize = FloatValue(18.f);
     ValueType iconHeight = FloatValue(0.45f); // Blocks above the top of the player's head.
     ValueType iconBackground = BoolValue(true);
+    std::chrono::steady_clock::time_point pausedUntil {};
+    int faultCount = 0;
     EnumData durabilitySource;
     ValueType maxDistance = FloatValue(32.f); // Blocks; 0 = unlimited.
 

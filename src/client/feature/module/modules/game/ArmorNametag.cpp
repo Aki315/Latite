@@ -114,6 +114,23 @@ std::string makeArmorLine(ArmorSnapshot const& armor, SlotLosses const& losses, 
     return text;
 }
 
+// Runs fn(arg) and reports false if it hit a native access violation (a null or stale pointer inside the game). The Icons
+// style reads other players' armor and draws it on the render thread, where the game can be changing the same players.
+// Plain data only here: __try can't be in a function that has objects with destructors.
+bool runGuarded(void (*fn)(void*), void* arg) {
+    __try {
+        fn(arg);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+template <typename F>
+bool guarded(F&& f) {
+    return runGuarded([](void* p) { (*static_cast<std::remove_reference_t<F>*>(p))(); }, &f);
+}
+
 d2d::Color percentColor(int percent) {
     if (percent >= kGreenAtOrAbove) return d2d::Color::RGB(85, 255, 85);
     if (percent >= kYellowAtOrAbove) return d2d::Color::RGB(255, 255, 85);
@@ -320,8 +337,15 @@ void ArmorNametag::onUpdate(Event&) {
 
 // Icons style: for every player in range, their armor pieces drawn above their head with the durability beside each one.
 // Items go through the game's own item drawing, like the Armor HUD, and the anchor is projected like Health Indicator.
+void ArmorNametag::noteFault(const char* what) {
+    // Skip the icons for a few seconds after a fault, instead of hitting the same bad pointer every frame.
+    pausedUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    if (++faultCount <= 5) Logger::Warn("[ArmorNametag] the game faulted while {} (caught, icons paused for 3 s; {} so far)", what, faultCount);
+}
+
 void ArmorNametag::onRenderLayer(Event& evG) {
     if (static_cast<LabelStyle>(slotLabelStyle.getSelectedKey()) != LabelStyle::Icons) return;
+    if (std::chrono::steady_clock::now() < pausedUntil) return;
 
     auto& ev = reinterpret_cast<RenderLayerEvent&>(evG);
     SDK::ScreenView* view = ev.getScreenView();
@@ -377,14 +401,29 @@ void ArmorNametag::onRenderLayer(Event& evG) {
         const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (maxDist > 0.f && distance > maxDist) continue;
 
-        const ArmorSnapshot armor = readArmor(actor);
+        // Only players that are on the screen get their armor read at all.
+        auto screen = WorldToScreen::convert(head, true);
+        if (!screen) continue;
+
+        ArmorSnapshot armor{};
+        SDK::ItemStack* stacks[kSlotCount] = {};
+        const bool readOk = guarded([&] {
+            armor = readArmor(actor);
+            for (int slot = 0; slot < kSlotCount; ++slot) {
+                if (armor[slot]) stacks[slot] = actor->getArmor(slot);
+            }
+        });
+        if (!readOk) {
+            noteFault("reading a player's armor");
+            continue;
+        }
         const SlotLosses losses = estimating ? estimatedLosses(trackers, actor, armor) : SlotLosses{};
 
         Entry entry{Vec2{}, distance, {}};
         // Helmet first, like the letters did.
         for (int slot = 0; slot < kSlotCount; ++slot) {
             if (!armor[slot]) continue;
-            auto* stack = actor->getArmor(slot);
+            auto* stack = stacks[slot];
             if (!stack) continue;
 
             const int shown = std::clamp(armor[slot]->remaining - losses[slot], 0, armor[slot]->maxDamage);
@@ -395,8 +434,6 @@ void ArmorNametag::onRenderLayer(Event& evG) {
         }
         if (entry.pieces.empty()) continue;
 
-        auto screen = WorldToScreen::convert(head, true);
-        if (!screen) continue;
         entry.screen = *screen;
         entries.push_back(std::move(entry));
     }
@@ -448,7 +485,17 @@ void ArmorNametag::onRenderLayer(Event& evG) {
 
     mc.flush(false);
     // The size is the icon width in the units of the position, divided by 48 (same as Vault Predictor and WAILA).
-    for (auto const& icon : icons) mc.drawItem(icon.stack, icon.pos, icon.size / 48.f, 1.f);
+    for (auto const& icon : icons) {
+        const bool drawn = guarded([&] {
+            // An empty slot or a stack whose item is gone would crash the game's item drawing.
+            if (!icon.stack || !icon.stack->getItem()) return;
+            mc.drawItem(icon.stack, icon.pos, icon.size / 48.f, 1.f);
+        });
+        if (!drawn) {
+            noteFault("drawing an armor icon");
+            break;
+        }
+    }
     mc.flush();
 }
 
