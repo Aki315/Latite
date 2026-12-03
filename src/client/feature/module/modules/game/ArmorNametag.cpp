@@ -64,7 +64,7 @@ ArmorSnapshot readArmor(SDK::Actor* actor) {
     if (!equipment || !equipment->armorContainer) return snapshot;
 
     for (int slot = 0; slot < kSlotCount; ++slot) {
-        auto* stack = actor->getArmor(slot);
+        auto* stack = ArmorEstimate::safeGetArmor(actor, slot);
         if (!stack) continue;
 
         auto* item = stack->getItem();
@@ -410,7 +410,7 @@ void ArmorNametag::onRenderLayer(Event& evG) {
         const bool readOk = guarded([&] {
             armor = readArmor(actor);
             for (int slot = 0; slot < kSlotCount; ++slot) {
-                if (armor[slot]) stacks[slot] = actor->getArmor(slot);
+                if (armor[slot]) stacks[slot] = ArmorEstimate::safeGetArmor(actor, slot);
             }
         });
         if (!readOk) {

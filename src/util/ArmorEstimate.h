@@ -234,6 +234,34 @@ namespace ArmorEstimate {
         }
     }
 
+    // Actor::getArmor() that reports a fault instead of crashing: false when the game faulted while reading the player's
+    // armor container (a player that is still spawning, is being removed or is respawning can have an equipment component
+    // with nothing behind it). No objects with destructors in here, which __try requires.
+    inline bool tryGetArmorGuarded(SDK::Actor* actor, int slot, SDK::ItemStack*& out) {
+        out = nullptr;
+        __try {
+            out = actor->getArmor(slot);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out = nullptr;
+            return false;
+        }
+    }
+
+    // The armor stack of a slot, or nullptr when empty or when the game faulted. The first few faults are logged, so a
+    // repeat shows up in the log and not as a crash.
+    inline SDK::ItemStack* safeGetArmor(SDK::Actor* actor, int slot) {
+        SDK::ItemStack* stack = nullptr;
+        if (!tryGetArmorGuarded(actor, slot, stack)) {
+            static int reported = 0;
+            if (reported < 5) {
+                ++reported;
+                Logger::Warn("[ArmorEstimate] the game faulted reading a player's armor (slot {}); skipped instead of crashing", slot);
+            }
+        }
+        return stack;
+    }
+
     // What the weapon in your hand has, logged once each time it changes so a wrong reading is easy to spot in the log.
     inline void logWeaponRead(std::string const& item, EnchantNbt::Enchants const& enchants) {
         static std::string last;
@@ -503,7 +531,7 @@ namespace ArmorEstimate {
         auto* equipment = actor->tryGetComponent<SDK::ActorEquipmentComponent>();
         if (!equipment || !equipment->armorContainer) return;
         for (int slot = 0; slot < 4; ++slot) {
-            auto* stack = actor->getArmor(slot);
+            auto* stack = safeGetArmor(actor, slot);
             if (stack && stack->getItem()) out[slot] = stack;
         }
     }

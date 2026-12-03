@@ -1179,7 +1179,7 @@ bool TargetHUD::gatherInfo(bool preview, TargetInfo& info) {
     if (auto* equipment = actor->tryGetComponent<SDK::ActorEquipmentComponent>()) {
         if (equipment->armorContainer) {
             for (int slot = 0; slot < 4; ++slot) {
-                auto* stack = actor->getArmor(slot);
+                auto* stack = ArmorEstimate::safeGetArmor(actor, slot);
                 if (stack && stack->getItem()) info.armor[slot] = stack;
             }
             if (std::get<BoolValue>(estimateArmor)) {
