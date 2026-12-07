@@ -58,6 +58,7 @@
 #include "modules/hud/MovablePaperdoll.h"
 #include "modules/hud/MovableScoreboard.h"
 #include "modules/hud/ReachDisplay.h"
+#include "modules/hud/KnockbackTest.h"
 #include "modules/hud/MovableBossbar.h"
 #include "modules/hud/ItemCounter.h"
 #include "modules/hud/Chat.h"
@@ -113,6 +114,7 @@ ModuleManager::ModuleManager() {
     this->items.push_back(std::make_shared<MovableScoreboard>());
     this->items.push_back(std::make_shared<Nickname>());
     this->items.push_back(std::make_shared<ReachDisplay>());
+    this->items.push_back(std::make_shared<KnockbackTest>());
     this->items.push_back(std::make_shared<MovableBossbar>());
     this->items.push_back(std::make_shared<ThirdPersonNametag>());
     this->items.push_back(std::make_shared<EnvironmentChanger>());
