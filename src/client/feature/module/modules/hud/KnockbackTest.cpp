@@ -9,7 +9,6 @@
 
 namespace {
 constexpr float kRadToDeg = 57.29577951f;
-constexpr int kReadAtMs = 500;     // How long after the hit the enemy's movement is read.
 constexpr float kMinMove = 0.25f;  // Less than this is the enemy's own walking, not knockback.
 
 // The yaw of a direction in Minecraft's convention (0 = +Z, a look direction is (-sin yaw, cos yaw)).
@@ -33,11 +32,23 @@ KnockbackTest::KnockbackTest()
                  LocalizeString::get("client.textmodule.knockbackTest.desc"), HUD, 1400.f) {
     listen<AttackEvent>((EventListenerFunc)&KnockbackTest::onAttack);
     Eventing::get().listen<RenderLevelEvent, &KnockbackTest::onRenderLevel>(this);
+    listen<AfterMoveEvent>((EventListenerFunc)&KnockbackTest::onAfterMove);
 
     addSetting("logToFile", LocalizeString::get("client.textmodule.knockbackTest.logToFile.name"),
                LocalizeString::get("client.textmodule.knockbackTest.logToFile.desc"), logToFile);
 
+    addSliderSetting("readAfterMs", LocalizeString::get("client.textmodule.knockbackTest.readAfterMs.name"),
+                     LocalizeString::get("client.textmodule.knockbackTest.readAfterMs.desc"), readAfterMs,
+                     FloatValue(150.f), FloatValue(600.f), FloatValue(10.f));
+    addSetting("onlySprint", LocalizeString::get("client.textmodule.knockbackTest.onlySprint.name"),
+               LocalizeString::get("client.textmodule.knockbackTest.onlySprint.desc"), onlySprint);
+
     result = L"hit someone";
+}
+
+void KnockbackTest::onAfterMove(Event& evG) {
+    auto& ev = reinterpret_cast<AfterMoveEvent&>(evG);
+    if (auto* input = ev.getMoveInputHandler()) sprintingNow = input->sprinting;
 }
 
 std::wstringstream KnockbackTest::text(bool isDefault, bool inEditor) {
@@ -57,6 +68,9 @@ void KnockbackTest::onAttack(Event& evG) {
     auto* target = ev.getActor();
     if (!lp || !target) return;
 
+    sprintHit = sprintingNow;
+    if (std::get<BoolValue>(onlySprint) && !sprintHit) return; // Not a sprint hit: leave the last result on screen.
+
     // A new hit restarts the measurement.
     tracking = true;
     got50 = got100 = false;
@@ -66,6 +80,9 @@ void KnockbackTest::onAttack(Event& evG) {
     posX = target->getPos().x;
     posZ = target->getPos().z;
     towardEnemy = yawOf(posX - lp->getPos().x, posZ - lp->getPos().z);
+    // What the enemy was already doing: their movement over the last game tick.
+    prevVelX = target->getPos().x - target->getPosOld().x;
+    prevVelZ = target->getPos().z - target->getPosOld().z;
     result = L"measuring...";
 }
 
@@ -88,7 +105,8 @@ void KnockbackTest::onRenderLevel(RenderLevelEvent&) {
         yaw100 = lp->getRot().y;
         got100 = true;
     }
-    if (elapsed < kReadAtMs) return;
+    const int readAt = static_cast<int>(std::get<FloatValue>(readAfterMs).value);
+    if (elapsed < readAt) return;
     tracking = false;
 
     SDK::Actor* target = nullptr;
@@ -103,12 +121,14 @@ void KnockbackTest::onRenderLevel(RenderLevelEvent&) {
         return;
     }
 
-    const float dx = target->getPos().x - posX;
-    const float dz = target->getPos().z - posZ;
+    // The enemy's own walking is taken out: what they would have covered at the speed they already had (per 50 ms tick).
+    const float ticks = static_cast<float>(elapsed) / 50.f;
+    const float dx = target->getPos().x - posX - prevVelX * ticks;
+    const float dz = target->getPos().z - posZ - prevVelZ * ticks;
     const float moved = std::sqrt(dx * dx + dz * dz);
 
     std::wostringstream out;
-    out << L"look " << deg(yawHit) << L" | +50ms " << deg(yaw50) << L" | +100ms " << deg(yaw100);
+    out << (sprintHit ? L"[sprint] " : L"[no sprint] ") << L"look " << deg(yawHit) << L" | +50ms " << deg(yaw50) << L" | +100ms " << deg(yaw100);
     const bool viewStill = apart(yawHit, yaw50) < 5.f && apart(yawHit, yaw100) < 5.f;
     if (viewStill) out << L" (your view did not move)";
 
