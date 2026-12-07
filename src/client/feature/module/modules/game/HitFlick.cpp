@@ -11,6 +11,7 @@
 #include "mc/common/world/Minecraft.h"
 #include "mc/common/world/actor/Actor.h"
 #include "mc/common/world/level/Level.h"
+#include "util/FlickDirection.h"
 
 #include <algorithm>
 #include <cmath>
@@ -68,6 +69,16 @@ namespace {
 HitFlick::HitFlick()
     : Module("HitFlick", LocalizeString::get("client.module.hitFlick.name"),
              LocalizeString::get("client.module.hitFlick.desc"), GAME, nokeybind) {
+    direction.addEntry(EnumEntry { FlickDirection::Left, LocalizeString::get("client.module.hitFlick.direction.left.name") });
+    direction.addEntry(EnumEntry { FlickDirection::Right, LocalizeString::get("client.module.hitFlick.direction.right.name") });
+    direction.addEntry(EnumEntry { FlickDirection::Back, LocalizeString::get("client.module.hitFlick.direction.back.name") });
+    direction.addEntry(EnumEntry { FlickDirection::TargetMovement,
+                                   LocalizeString::get("client.module.hitFlick.direction.target.name") });
+    addEnumSetting("direction", LocalizeString::get("client.module.hitFlick.direction.name"),
+                   LocalizeString::get("client.module.hitFlick.direction.desc"), direction);
+    addSliderSetting("flickAngle", LocalizeString::get("client.module.hitFlick.flickAngle.name"),
+                     LocalizeString::get("client.module.hitFlick.flickAngle.desc"), flickAngle, FloatValue(10.f),
+                     FloatValue(180.f), FloatValue(5.f));
     addSliderSetting("flickDuration", LocalizeString::get("client.module.hitFlick.flickDuration.name"),
                      LocalizeString::get("client.module.hitFlick.flickDuration.desc"), flickDuration,
                      FloatValue(40.f), FloatValue(500.f), FloatValue(10.f));
@@ -124,23 +135,37 @@ void HitFlick::onAttack(Event& evGeneric) {
 bool HitFlick::startFlick(uint64_t runtimeId, std::chrono::steady_clock::time_point now) {
     auto* client = SDK::ClientInstance::get();
     auto* localPlayer = client ? client->getLocalPlayer() : nullptr;
-    auto* target = findActor(runtimeId);
-    if (!localPlayer || !target) {
+    if (!localPlayer) {
         return false;
-    }
-
-    // Prefer the target's velocity. If it has not been updated yet, use the
-    // displacement since its previous position as a fallback.
-    Vec3 movement = target->getVelocity();
-    if (movement.x * movement.x + movement.z * movement.z < 0.0001f) {
-        movement = target->getPos() - target->getPosOld();
     }
 
     const Vec2 currentRotation = localPlayer->getRot();
+    const int mode = direction.getSelectedKey();
     float yaw = 0.f;
-    if (!movementYaw(movement, currentRotation.y, yaw)) {
-        // The target is not moving, so there is nothing to flick toward.
-        return false;
+
+    if (mode == FlickDirection::TargetMovement) {
+        auto* target = findActor(runtimeId);
+        if (!target) {
+            return false;
+        }
+
+        // Prefer the target's velocity. If it has not been updated yet, use the
+        // displacement since its previous position as a fallback.
+        Vec3 movement = target->getVelocity();
+        if (movement.x * movement.x + movement.z * movement.z < 0.0001f) {
+            movement = target->getPos() - target->getPosOld();
+        }
+
+        if (!movementYaw(movement, currentRotation.y, yaw)) {
+            // The target is not moving, so there is nothing to flick toward.
+            return false;
+        }
+    } else {
+        // Left, Right or Back: relative to where you are facing, whatever the hit player does.
+        const float angle = std::clamp(std::get<FloatValue>(flickAngle).value, 10.f, 180.f);
+        if (!FlickDirection::fixedYaw(mode, currentRotation.y, angle, yaw)) {
+            return false;
+        }
     }
 
     flickPitch = currentRotation.x;
@@ -183,7 +208,8 @@ void HitFlick::onPacketReceive(Event& evGeneric) {
     const uint64_t id = hit->runtimeId;
     pendingHits.erase(hit);
 
-    const int delayMs = msSetting(sampleDelay, 0, 150);
+    // The delay only exists to catch the knockback when following the target's movement; the fixed directions don't need it.
+    const int delayMs = direction.getSelectedKey() == FlickDirection::TargetMovement ? msSetting(sampleDelay, 0, 150) : 0;
     if (delayMs <= 0) {
         startFlick(id, now);
         return;

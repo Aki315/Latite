@@ -14,6 +14,10 @@ public:
     void onDisable() override;
 
 private:
+    // Where the view flicks to. Left, Right and Back are relative to the way you are facing (see util/FlickDirection.h);
+    // Target Movement is the older behavior, following where the hit player moves.
+    EnumData direction;
+    ValueType flickAngle = FloatValue(90.f);        // How far Left and Right turn (degrees). Back always turns all the way around.
     ValueType flickDuration = FloatValue(140.f);
     ValueType hitWindow = FloatValue(900.f);        // How long after a swing a hurt packet still counts as that hit (ms).
     ValueType sampleDelay = FloatValue(0.f);        // Wait this long after the hurt packet before reading the target's movement (ms). 0 = read at once.
