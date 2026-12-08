@@ -1252,6 +1252,8 @@
         "client.module.autoDisplacement.diagnostics.desc": "Writes a timing log of attacks, outgoing movement packets and your yaw to the Latite log, to check that the saved direction reaches the server in time.",
         "client.module.autoDisplacement.packetProbe.name": "Packet Probe",
         "client.module.autoDisplacement.packetProbe.desc": "Needs Diagnostics Log. Read-only: while you turn around (look left/right and up/down) it logs which byte offsets of the outgoing movement packet hold your yaw and pitch. Used to find where the yaw is stored. Turn off afterwards.",
+        "client.module.autoDisplacement.packetMoveHead.name": "Packet Yaw: Move Head",
+        "client.module.autoDisplacement.packetMoveHead.desc": "Packet Yaw mode only. On: your player's head also turns to the saved direction while the activation key is held, then goes back. The head-yaw value inside the packet is changed too, but only after the client has checked at runtime that it really is that field. Off: only the packet yaw changes (your head does not move).",
         "client.module.autoDisplacement.saved": "Knockback direction saved: {}°",
         "client.module.autoDisplacement.saveBlocked": "Release the activation key before saving a new direction."
     }

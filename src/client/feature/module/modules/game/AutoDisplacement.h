@@ -67,6 +67,10 @@ private:
     void restoreHead(float yaw);
     void probeAuthInput(SDK::Packet* pkt);
     void rewriteAuthInput(SDK::Packet* pkt);
+    void trackHeadField(const char* raw, float pktYaw);
+    void updatePacketHead(Clock::time_point now);
+    void resetHeadField();
+    [[nodiscard]] bool packetWindowOpen(Clock::time_point now);
     void resetProbe();
     template<typename... Args>
     void diag(std::string_view fmt, Args&&... args); // defined in the .cpp (only used there)
@@ -82,6 +86,7 @@ private:
     ValueType notifyOnSave = BoolValue(true);
     ValueType diagnostics = BoolValue(false);
     ValueType packetProbe = BoolValue(false);
+    ValueType packetMoveHead = BoolValue(false);
 
     // --- state (main thread only, except where noted)
     float savedYaw = 0.f;
@@ -121,4 +126,14 @@ private:
     uint32_t rewriteCount = 0;
     uint32_t guardFailures = 0;
     bool rewriteOffThreadWarned = false;
+
+    // Packet Yaw "Move Head": local head turned to the saved yaw while the packet window is open, and the
+    // packet's head-yaw field rewritten once its offset has been verified at runtime (never assumed).
+    bool packetHeadApplied = false;   // local head currently forced to savedYaw
+    int headFieldStreak = 0;          // consecutive packets whose head field equalled the packet yaw
+    float headFieldFirstYaw = 0.f;
+    bool headFieldVaried = false;     // the matching yaw changed while matching (rules out a constant field)
+    bool headFieldVerified = false;
+    uint32_t headFieldSamples = 0;
+    bool headFieldGaveUp = false;
 };

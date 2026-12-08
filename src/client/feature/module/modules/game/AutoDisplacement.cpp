@@ -37,6 +37,15 @@ namespace {
     constexpr size_t kAuthInputYawOffset = 0x34;
     constexpr float kGuardToleranceDeg = 2.f;
 
+    // Where the head yaw MIGHT be in the packet object: the protocol order is rotation(pitch,yaw), position(3),
+    // move vector(2), head yaw, which would put it at 0x30 + 8 + 12 + 8. This is an inference from the public
+    // protocol order, NOT a measurement, so it is only ever written after trackHeadField() has seen it equal the
+    // packet's own yaw for several packets while the yaw was changing.
+    constexpr size_t kAuthInputHeadYawOffset = 0x4C;
+    constexpr float kHeadMatchToleranceDeg = 0.5f;
+    constexpr int kHeadVerifyStreak = 8;
+    constexpr uint32_t kHeadGiveUpSamples = 400;
+
     // Minimum/maximum tail so a mis-set slider cannot leave the override stuck or make it useless.
     constexpr float kMinTailMs = 50.f;
     constexpr float kMaxTailMs = 500.f;
@@ -112,6 +121,8 @@ AutoDisplacement::AutoDisplacement()
     probeSetting->callback = [this](Setting&) {
         resetProbe();
     };
+    addSetting("packetMoveHead", LocalizeString::get("client.module.autoDisplacement.packetMoveHead.name"),
+               LocalizeString::get("client.module.autoDisplacement.packetMoveHead.desc"), packetMoveHead);
 
     listen<KeyUpdateEvent>(static_cast<EventListenerFunc>(&AutoDisplacement::onKeyUpdate));
     listen<ClickEvent>(static_cast<EventListenerFunc>(&AutoDisplacement::onClick));
@@ -128,6 +139,7 @@ AutoDisplacement::AutoDisplacement()
 void AutoDisplacement::onEnable() {
     resetInput();
     resetProbe();
+    resetHeadField();
 }
 
 void AutoDisplacement::onDisable() {
@@ -135,6 +147,12 @@ void AutoDisplacement::onDisable() {
     // Only the head needs a manual put-back, using the last real camera yaw we saw.
     if (overrideApplied && haveLook) {
         restoreHead(UpdatePlayerCameraEvent::decodeLookAngles(lastLookAngles).y);
+    }
+    if (packetHeadApplied) {
+        packetHeadApplied = false;
+        auto* ci = SDK::ClientInstance::get();
+        auto* lp = ci ? ci->getLocalPlayer() : nullptr;
+        if (lp && lp->actorRotation) lp->setYHeadRotations(lp->getRot().y, lp->getRot().y);
     }
     resetInput();
     overrideApplied = false;
@@ -308,6 +326,9 @@ void AutoDisplacement::onCameraUpdate(Event& evG) {
         haveLook = true;
     }
 
+    // Packet Yaw mode: optionally turn the visible head too. Never touches the camera or the player rotation.
+    if (applyMode() == ApplyMode::Packet || packetHeadApplied) updatePacketHead(now);
+
     if (!windowWanted(now)) {
         if (overrideApplied) {
             // First update without override: the player rotation is rewritten from the real camera now.
@@ -383,12 +404,82 @@ void AutoDisplacement::onLeaveGame(Event& evG) {
     hasSavedYaw = false;
     overrideApplied = false;
     headRestorePending = false;
+    packetHeadApplied = false;
+    resetHeadField();
     haveLook = false;
     lastAttackTicks.store(0);
     lastAttackTarget.store(0);
 }
 
 // --- packet yaw rewrite (Apply Mode: Packet) ---------------------------------------------------------------------
+
+bool AutoDisplacement::packetWindowOpen(Clock::time_point now) {
+    return hasSavedYaw && (activationHeld || now < holdUntil) && cursorGrabbed();
+}
+
+void AutoDisplacement::resetHeadField() {
+    headFieldStreak = 0;
+    headFieldFirstYaw = 0.f;
+    headFieldVaried = false;
+    headFieldVerified = false;
+    headFieldSamples = 0;
+    headFieldGaveUp = false;
+}
+
+// Local head only (called from the camera update, i.e. the game thread). While the packet window is open the
+// head of the local player model is turned to the saved yaw; when it closes it is put back to the real yaw.
+void AutoDisplacement::updatePacketHead(Clock::time_point now) {
+    auto* ci = SDK::ClientInstance::get();
+    auto* lp = ci ? ci->getLocalPlayer() : nullptr;
+    if (!lp || !lp->actorRotation) return;
+
+    const bool want = applyMode() == ApplyMode::Packet && std::get<BoolValue>(packetMoveHead).value &&
+                      packetWindowOpen(now);
+    if (want) {
+        lp->setYHeadRotations(savedYaw, savedYaw);
+        if (!packetHeadApplied) diag("[AutoDisplacement] packet head ON yaw={:.1f}", savedYaw);
+        packetHeadApplied = true;
+    } else if (packetHeadApplied) {
+        // The player rotation was never changed in Packet mode, so it still holds the real yaw.
+        packetHeadApplied = false;
+        const float real = lp->getRot().y;
+        lp->setYHeadRotations(real, real);
+        diag("[AutoDisplacement] packet head OFF (back to {:.1f})", real);
+    }
+}
+
+// Decides, from the packets themselves, whether kAuthInputHeadYawOffset really is the head-yaw field. Runs on
+// the REAL values (before any rewrite): the field must equal the packet's own yaw for kHeadVerifyStreak packets
+// in a row while that yaw actually changes. Yaw near 0 is skipped because zero-valued fields match by accident.
+void AutoDisplacement::trackHeadField(const char* raw, float pktYaw) {
+    if (headFieldVerified || headFieldGaveUp) return;
+    if (std::fabs(pktYaw) <= 5.f) return;
+
+    float head = 0.f;
+    std::memcpy(&head, raw + kAuthInputHeadYawOffset, sizeof(float));
+    ++headFieldSamples;
+
+    const bool match = std::isfinite(head) && std::fabs(std::remainder(head - pktYaw, 360.f)) <= kHeadMatchToleranceDeg;
+    if (!match) {
+        headFieldStreak = 0;
+        headFieldVaried = false;
+        if (headFieldSamples >= kHeadGiveUpSamples) {
+            headFieldGaveUp = true;
+            Logger::Info("[AutoDisplacement] packet head field at 0x{:X} never matched the packet yaw (last {:.1f} vs "
+                         "{:.1f}); only the local head will move",
+                         kAuthInputHeadYawOffset, head, pktYaw);
+        }
+        return;
+    }
+    if (headFieldStreak == 0) headFieldFirstYaw = pktYaw;
+    else if (std::fabs(std::remainder(pktYaw - headFieldFirstYaw, 360.f)) > 3.f) headFieldVaried = true;
+
+    if (++headFieldStreak >= kHeadVerifyStreak && headFieldVaried) {
+        headFieldVerified = true;
+        Logger::Info("[AutoDisplacement] packet head-yaw field verified at 0x{:X}; it will follow the saved yaw",
+                     kAuthInputHeadYawOffset);
+    }
+}
 
 // Replaces the yaw inside the outgoing PLAYER_AUTH_INPUT packet with the saved yaw while the window is open.
 // The player rotation, the camera and hit selection are not touched, so aiming at the enemy keeps working and
@@ -407,7 +498,9 @@ void AutoDisplacement::rewriteAuthInput(SDK::Packet* pkt) {
     }
 
     const auto now = Clock::now();
-    if (!(activationHeld || now < holdUntil) || !cursorGrabbed()) return;
+    const bool windowOpen = packetWindowOpen(now);
+    const bool moveHead = std::get<BoolValue>(packetMoveHead).value;
+    if (!windowOpen && !(moveHead && !headFieldVerified && !headFieldGaveUp)) return;
 
     auto* ci = SDK::ClientInstance::get();
     auto* lp = ci ? ci->getLocalPlayer() : nullptr;
@@ -425,6 +518,12 @@ void AutoDisplacement::rewriteAuthInput(SDK::Packet* pkt) {
     const bool matches = std::isfinite(pktPitch) && std::isfinite(pktYaw) &&
                          std::fabs(pktPitch - real.x) <= kGuardToleranceDeg &&
                          std::fabs(std::remainder(pktYaw - real.y, 360.f)) <= kGuardToleranceDeg;
+    // Verify the head-yaw field on the real, unmodified packet (also while the window is closed).
+    if (matches && moveHead && accessible(pkt, kAuthInputHeadYawOffset + sizeof(float), false)) {
+        trackHeadField(raw, pktYaw);
+    }
+    if (!windowOpen) return;
+
     if (!matches) {
         if (++guardFailures <= 5) {
             Logger::Info("[AutoDisplacement] packet layout guard failed (packet pitch/yaw {:.1f}/{:.1f}, player {:.1f}/{:.1f}); "
@@ -435,6 +534,9 @@ void AutoDisplacement::rewriteAuthInput(SDK::Packet* pkt) {
     }
 
     std::memcpy(raw + kAuthInputYawOffset, &savedYaw, sizeof(float));
+    if (moveHead && headFieldVerified && accessible(pkt, kAuthInputHeadYawOffset + sizeof(float), true)) {
+        std::memcpy(raw + kAuthInputHeadYawOffset, &savedYaw, sizeof(float));
+    }
     ++rewriteCount;
     if (rewriteCount == 1) {
         diag("[AutoDisplacement] packet rewrite active: first PLAYER_AUTH_INPUT yaw {:.1f} -> {:.1f}", pktYaw, savedYaw);
