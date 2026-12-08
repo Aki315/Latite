@@ -391,10 +391,10 @@ SDK::GuiMessage& GenericHooks::hkAddMessage(void* obj, SDK::GuiMessage& msg) {
 }
 
 void GenericHooks::hkUpdatePlayer(SDK::CameraComponent* obj, void* a, void* b) {
-    UpdatePlayerCameraEvent ev {};
+    // Hand the raw camera quaternion to listeners so they can read the real camera angles lazily.
+    UpdatePlayerCameraEvent ev { obj->lookAngles };
     Eventing::get().dispatch(ev);
 
-    auto oAngles = util::QuaternionToRot(obj->lookAngles);
     auto origAngles = obj->lookAngles;
 
     if (ev.getNewRot()) {
