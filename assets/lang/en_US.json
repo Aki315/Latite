@@ -1236,6 +1236,8 @@
         "client.module.autoDisplacement.applyMode.onAttack.desc": "Only while the activation key and the attack button are held, plus a short time after each attack. The first hit of a combo may still reach the server before the saved direction.",
         "client.module.autoDisplacement.applyMode.whileHeld.name": "While Held",
         "client.module.autoDisplacement.applyMode.whileHeld.desc": "The whole time the activation key is held. Recommended: the server gets the saved direction before your attack arrives. Your view and aim may follow the saved direction while it is held.",
+        "client.module.autoDisplacement.applyMode.packet.name": "Packet Yaw",
+        "client.module.autoDisplacement.applyMode.packet.desc": "Recommended. Only the yaw inside the outgoing movement packets is replaced while the activation key is held (plus a short tail). Your view, aim and camera do not move, so you can aim at the enemy normally. Needs the packet layout found with Packet Probe; if it does not match, nothing is changed.",
         "client.module.autoDisplacement.holdAfter.name": "Hold After Attack",
         "client.module.autoDisplacement.holdAfter.desc": "How long, in milliseconds, the saved direction stays applied after your last attack or after you release the key. It should cover at least one server tick (50 ms) plus your ping jitter.",
         "client.module.autoDisplacement.playersOnly.name": "Players Only",

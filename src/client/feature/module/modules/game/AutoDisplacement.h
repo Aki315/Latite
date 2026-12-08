@@ -42,6 +42,7 @@ private:
     enum class ApplyMode : int {
         WhileHeld = 0, // whole time the activation key is held (+ tail after release): guaranteed lead time
         OnAttack = 1,  // activation key + attack button (+ tail after each attack): lead only for follow-up hits
+        Packet = 2,    // outgoing PLAYER_AUTH_INPUT yaw only, while the key is held (+ tail); aim/camera untouched
     };
 
     // --- events
@@ -65,6 +66,7 @@ private:
     void resetInput();
     void restoreHead(float yaw);
     void probeAuthInput(SDK::Packet* pkt);
+    void rewriteAuthInput(SDK::Packet* pkt);
     void resetProbe();
     template<typename... Args>
     void diag(std::string_view fmt, Args&&... args); // defined in the .cpp (only used there)
@@ -114,4 +116,9 @@ private:
     int probePitchSamples = 0;
     int probeSeen = 0;
     bool probeDone = false;
+
+    // Packet-yaw rewrite state (main thread only)
+    uint32_t rewriteCount = 0;
+    uint32_t guardFailures = 0;
+    bool rewriteOffThreadWarned = false;
 };

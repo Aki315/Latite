@@ -29,6 +29,14 @@ namespace {
     constexpr uint8_t kPacketInventoryTransaction = 0x1E;
     constexpr uint8_t kPacketPlayerAuthInput = 0x90;
 
+    // Byte offsets, from the start of the PLAYER_AUTH_INPUT packet OBJECT (vtable pointer included), of the
+    // player's rotation as a (pitch, yaw) float pair. Measured with the Packet Probe on a 2026-12-08 build
+    // (pitch 21/21 samples, yaw 40/40 samples). These are NOT protocol constants and may change with the game
+    // version, so every write is guarded: the packet's own pitch/yaw must match the local player's rotation first.
+    constexpr size_t kAuthInputPitchOffset = 0x30;
+    constexpr size_t kAuthInputYawOffset = 0x34;
+    constexpr float kGuardToleranceDeg = 2.f;
+
     // Minimum/maximum tail so a mis-set slider cannot leave the override stuck or make it useless.
     constexpr float kMinTailMs = 50.f;
     constexpr float kMaxTailMs = 500.f;
@@ -37,16 +45,18 @@ namespace {
     constexpr auto kLookMaxAge = std::chrono::milliseconds(250);
 
     // True when [p, p + n) is committed, readable memory (so a raw read cannot fault).
-    bool readable(const void* p, size_t n) {
+    bool accessible(const void* p, size_t n, bool write) {
         auto addr = reinterpret_cast<uintptr_t>(p);
         const auto end = addr + n;
         constexpr DWORD ok = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
                              PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        constexpr DWORD okWrite = PAGE_READWRITE | PAGE_EXECUTE_READWRITE;
         while (addr < end) {
             MEMORY_BASIC_INFORMATION mbi {};
             if (!VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi))) return false;
             if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(mbi.Protect & ok))
                 return false;
+            if (write && !(mbi.Protect & okWrite)) return false;
             addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
         }
         return true;
@@ -75,6 +85,8 @@ AutoDisplacement::AutoDisplacement()
                              LocalizeString::get("client.module.autoDisplacement.applyMode.whileHeld.desc") });
     applyModeData.addEntry({ 1, LocalizeString::get("client.module.autoDisplacement.applyMode.onAttack.name"),
                              LocalizeString::get("client.module.autoDisplacement.applyMode.onAttack.desc") });
+    applyModeData.addEntry({ 2, LocalizeString::get("client.module.autoDisplacement.applyMode.packet.name"),
+                             LocalizeString::get("client.module.autoDisplacement.applyMode.packet.desc") });
 
     addSetting("saveDirectionKey", LocalizeString::get("client.module.autoDisplacement.saveDirectionKey.name"),
                LocalizeString::get("client.module.autoDisplacement.saveDirectionKey.desc"), saveDirectionKey);
@@ -149,6 +161,8 @@ bool AutoDisplacement::cursorGrabbed() {
 
 bool AutoDisplacement::windowWanted(Clock::time_point now) {
     if (!hasSavedYaw) return false;
+    // Packet mode never touches the player rotation or the camera: only the outgoing packet is changed.
+    if (applyMode() == ApplyMode::Packet) return false;
 
     bool wanted = false;
     if (now < holdUntil) {
@@ -167,7 +181,7 @@ void AutoDisplacement::extendWindow(Clock::time_point now) {
 void AutoDisplacement::setActivation(bool down, Clock::time_point now) {
     if (down == activationHeld) return;
     activationHeld = down;
-    if (!down && overrideApplied) {
+    if (!down && (overrideApplied || applyMode() == ApplyMode::Packet)) {
         // Keep the saved yaw on the wire a little longer so an attack that is still in flight is covered.
         extendWindow(now);
     }
@@ -374,6 +388,59 @@ void AutoDisplacement::onLeaveGame(Event& evG) {
     lastAttackTarget.store(0);
 }
 
+// --- packet yaw rewrite (Apply Mode: Packet) ---------------------------------------------------------------------
+
+// Replaces the yaw inside the outgoing PLAYER_AUTH_INPUT packet with the saved yaw while the window is open.
+// The player rotation, the camera and hit selection are not touched, so aiming at the enemy keeps working and
+// every movement packet sent while the key is held carries the saved yaw (this removes the lead-time problem).
+// The write only happens if the packet's own (pitch, yaw) at the probed offsets match the local player's rotation,
+// so on a game version where the layout differs this does nothing instead of corrupting the packet.
+void AutoDisplacement::rewriteAuthInput(SDK::Packet* pkt) {
+    if (!hasSavedYaw) return;
+
+    if (!Latite::isMainThread()) {
+        if (!rewriteOffThreadWarned) {
+            rewriteOffThreadWarned = true;
+            Logger::Info("[AutoDisplacement] PLAYER_AUTH_INPUT is sent off the game thread; packet rewrite disabled");
+        }
+        return;
+    }
+
+    const auto now = Clock::now();
+    if (!(activationHeld || now < holdUntil) || !cursorGrabbed()) return;
+
+    auto* ci = SDK::ClientInstance::get();
+    auto* lp = ci ? ci->getLocalPlayer() : nullptr;
+    if (!lp || !lp->actorRotation) return;
+
+    constexpr size_t needed = kAuthInputYawOffset + sizeof(float);
+    if (!accessible(pkt, needed, true)) return;
+
+    auto* raw = reinterpret_cast<char*>(pkt);
+    float pktPitch = 0.f, pktYaw = 0.f;
+    std::memcpy(&pktPitch, raw + kAuthInputPitchOffset, sizeof(float));
+    std::memcpy(&pktYaw, raw + kAuthInputYawOffset, sizeof(float));
+
+    const Vec2 real = lp->getRot();
+    const bool matches = std::isfinite(pktPitch) && std::isfinite(pktYaw) &&
+                         std::fabs(pktPitch - real.x) <= kGuardToleranceDeg &&
+                         std::fabs(std::remainder(pktYaw - real.y, 360.f)) <= kGuardToleranceDeg;
+    if (!matches) {
+        if (++guardFailures <= 5) {
+            Logger::Info("[AutoDisplacement] packet layout guard failed (packet pitch/yaw {:.1f}/{:.1f}, player {:.1f}/{:.1f}); "
+                         "not rewriting",
+                         pktPitch, pktYaw, real.x, real.y);
+        }
+        return;
+    }
+
+    std::memcpy(raw + kAuthInputYawOffset, &savedYaw, sizeof(float));
+    ++rewriteCount;
+    if (rewriteCount == 1) {
+        diag("[AutoDisplacement] packet rewrite active: first PLAYER_AUTH_INPUT yaw {:.1f} -> {:.1f}", pktYaw, savedYaw);
+    }
+}
+
 // --- diagnostics only ------------------------------------------------------------------------------------------
 
 void AutoDisplacement::resetProbe() {
@@ -401,7 +468,7 @@ void AutoDisplacement::probeAuthInput(SDK::Packet* pkt) {
     if (!useYaw && !usePitch) return; // zero-ish values match unrelated zero fields
 
     size_t bytes = kProbeFloats * sizeof(float);
-    while (bytes >= 0x40 && !readable(pkt, bytes)) bytes /= 2;
+    while (bytes >= 0x40 && !accessible(pkt, bytes, false)) bytes /= 2;
     if (bytes < 0x40) {
         Logger::Info("[AutoDisplacement] probe: packet memory is not readable, skipping");
         return;
@@ -445,13 +512,14 @@ void AutoDisplacement::probeAuthInput(SDK::Packet* pkt) {
 }
 
 void AutoDisplacement::onSendPacket(Event& evG) {
-    if (!std::get<BoolValue>(diagnostics).value) return;
-
     auto& ev = reinterpret_cast<SendPacketEvent&>(evG);
     SDK::Packet* pkt = ev.getPacket();
     if (!pkt) return;
 
     const auto id = static_cast<uint8_t>(pkt->getID());
+    if (id == kPacketPlayerAuthInput && applyMode() == ApplyMode::Packet) rewriteAuthInput(pkt);
+
+    if (!std::get<BoolValue>(diagnostics).value) return;
     if (id != kPacketMovePlayer && id != kPacketInventoryTransaction && id != kPacketPlayerAuthInput) return;
 
     if (id == kPacketPlayerAuthInput && std::get<BoolValue>(packetProbe).value) probeAuthInput(pkt);
@@ -478,9 +546,13 @@ void AutoDisplacement::onSendPacket(Event& evG) {
     const char* name = id == kPacketPlayerAuthInput ? "PLAYER_AUTH_INPUT"
                        : id == kPacketMovePlayer    ? "MOVE_PLAYER"
                                                     : "INVENTORY_TRANSACTION";
-    Logger::Info("[AutoDisplacement] SEND {} t={}ms since_attack={:.0f}ms player_yaw={:.1f} saved_yaw={:.1f}", name,
-                 std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000000,
-                 sinceAttack, yaw, savedYaw);
+    float pktYaw = std::numeric_limits<float>::quiet_NaN();
+    if (id == kPacketPlayerAuthInput && accessible(pkt, kAuthInputYawOffset + sizeof(float), false))
+        std::memcpy(&pktYaw, reinterpret_cast<const char*>(pkt) + kAuthInputYawOffset, sizeof(float));
+
+    Logger::Info("[AutoDisplacement] SEND {} t={}ms since_attack={:.0f}ms player_yaw={:.1f} pkt_yaw={:.1f} saved_yaw={:.1f}",
+                 name, std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000000,
+                 sinceAttack, yaw, pktYaw, savedYaw);
 }
 
 void AutoDisplacement::onPacketReceive(Event& evG) {
