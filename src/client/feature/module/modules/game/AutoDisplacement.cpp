@@ -15,6 +15,7 @@
 #include "mc/common/world/level/Level.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -34,6 +35,22 @@ namespace {
 
     // How old the cached camera quaternion may be when the save key is pressed.
     constexpr auto kLookMaxAge = std::chrono::milliseconds(250);
+
+    // True when [p, p + n) is committed, readable memory (so a raw read cannot fault).
+    bool readable(const void* p, size_t n) {
+        auto addr = reinterpret_cast<uintptr_t>(p);
+        const auto end = addr + n;
+        constexpr DWORD ok = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        while (addr < end) {
+            MEMORY_BASIC_INFORMATION mbi {};
+            if (!VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi))) return false;
+            if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(mbi.Protect & ok))
+                return false;
+            addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        }
+        return true;
+    }
 
     std::string_view hitTypeName(SDK::HitType t) {
         switch (t) {
@@ -78,6 +95,11 @@ AutoDisplacement::AutoDisplacement()
                LocalizeString::get("client.module.autoDisplacement.notifySave.desc"), notifyOnSave);
     addSetting("diagnostics", LocalizeString::get("client.module.autoDisplacement.diagnostics.name"),
                LocalizeString::get("client.module.autoDisplacement.diagnostics.desc"), diagnostics);
+    auto probeSetting = addSetting("packetProbe", LocalizeString::get("client.module.autoDisplacement.packetProbe.name"),
+                                   LocalizeString::get("client.module.autoDisplacement.packetProbe.desc"), packetProbe);
+    probeSetting->callback = [this](Setting&) {
+        resetProbe();
+    };
 
     listen<KeyUpdateEvent>(static_cast<EventListenerFunc>(&AutoDisplacement::onKeyUpdate));
     listen<ClickEvent>(static_cast<EventListenerFunc>(&AutoDisplacement::onClick));
@@ -93,6 +115,7 @@ AutoDisplacement::AutoDisplacement()
 
 void AutoDisplacement::onEnable() {
     resetInput();
+    resetProbe();
 }
 
 void AutoDisplacement::onDisable() {
@@ -353,6 +376,74 @@ void AutoDisplacement::onLeaveGame(Event& evG) {
 
 // --- diagnostics only ------------------------------------------------------------------------------------------
 
+void AutoDisplacement::resetProbe() {
+    probeYawHits.fill(0);
+    probePitchHits.fill(0);
+    probeYawSamples = probePitchSamples = probeSeen = 0;
+    probeDone = false;
+}
+
+// Read-only. Looks for 4-byte-aligned float fields in the first 0x200 bytes of the outgoing PLAYER_AUTH_INPUT
+// packet object whose value equals the local player's current yaw (rotation.y) / pitch (rotation.x). Nothing is
+// written. The packet is built a moment before it is sent, so a small tolerance is used and the result is the
+// tally over many samples: a real field matches in (nearly) every sample, a coincidence does not.
+void AutoDisplacement::probeAuthInput(SDK::Packet* pkt) {
+    if (probeDone || !pkt || !Latite::isMainThread()) return;
+    if (++probeSeen % 3 != 0) return; // ~every 150 ms
+
+    auto* ci = SDK::ClientInstance::get();
+    auto* lp = ci ? ci->getLocalPlayer() : nullptr;
+    if (!lp || !lp->actorRotation) return;
+    const float pitch = lp->getRot().x;
+    const float yaw = lp->getRot().y;
+    const bool useYaw = std::fabs(yaw) > 1.f;
+    const bool usePitch = std::fabs(pitch) > 1.f && std::fabs(pitch - yaw) > 1.f;
+    if (!useYaw && !usePitch) return; // zero-ish values match unrelated zero fields
+
+    size_t bytes = kProbeFloats * sizeof(float);
+    while (bytes >= 0x40 && !readable(pkt, bytes)) bytes /= 2;
+    if (bytes < 0x40) {
+        Logger::Info("[AutoDisplacement] probe: packet memory is not readable, skipping");
+        return;
+    }
+
+    float buf[kProbeFloats];
+    std::memcpy(buf, pkt, bytes);
+    const size_t n = bytes / sizeof(float);
+    constexpr float tol = 0.25f;
+
+    std::string yawOffs, pitchOffs;
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(buf[i])) continue;
+        if (useYaw && std::fabs(buf[i] - yaw) < tol) {
+            ++probeYawHits[i];
+            yawOffs += std::format(" 0x{:X}", i * 4);
+        }
+        if (usePitch && std::fabs(buf[i] - pitch) < tol) {
+            ++probePitchHits[i];
+            pitchOffs += std::format(" 0x{:X}", i * 4);
+        }
+    }
+    if (useYaw) ++probeYawSamples;
+    if (usePitch) ++probePitchSamples;
+
+    Logger::Info("[AutoDisplacement] probe sample yaw={:.2f} pitch={:.2f} scanned=0x{:X} yawAt:{} pitchAt:{}", yaw,
+                 pitch, bytes, yawOffs.empty() ? " -" : yawOffs, pitchOffs.empty() ? " -" : pitchOffs);
+
+    if (probeYawSamples >= kProbeMaxSamples && probePitchSamples >= kProbeMaxSamples / 2) {
+        probeDone = true;
+        std::string yawSum, pitchSum;
+        for (size_t i = 0; i < n; ++i) {
+            if (probeYawSamples && probeYawHits[i] * 10 >= probeYawSamples * 8)
+                yawSum += std::format(" 0x{:X}({}/{})", i * 4, probeYawHits[i], probeYawSamples);
+            if (probePitchSamples && probePitchHits[i] * 10 >= probePitchSamples * 8)
+                pitchSum += std::format(" 0x{:X}({}/{})", i * 4, probePitchHits[i], probePitchSamples);
+        }
+        Logger::Info("[AutoDisplacement] probe RESULT (offsets matching in >=80% of samples) yaw:{} pitch:{}",
+                     yawSum.empty() ? " none" : yawSum, pitchSum.empty() ? " none" : pitchSum);
+    }
+}
+
 void AutoDisplacement::onSendPacket(Event& evG) {
     if (!std::get<BoolValue>(diagnostics).value) return;
 
@@ -362,6 +453,8 @@ void AutoDisplacement::onSendPacket(Event& evG) {
 
     const auto id = static_cast<uint8_t>(pkt->getID());
     if (id != kPacketMovePlayer && id != kPacketInventoryTransaction && id != kPacketPlayerAuthInput) return;
+
+    if (id == kPacketPlayerAuthInput && std::get<BoolValue>(packetProbe).value) probeAuthInput(pkt);
 
     const bool mainThread = Latite::isMainThread();
     const auto now = Clock::now();

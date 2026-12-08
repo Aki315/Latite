@@ -3,10 +3,15 @@
 #include "client/feature/module/Module.h"
 #include "util/LMath.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string_view>
+
+namespace SDK {
+    class Packet;
+}
 
 // Auto Displacement (v2)
 //
@@ -59,6 +64,8 @@ private:
     void saveDirection(Clock::time_point now);
     void resetInput();
     void restoreHead(float yaw);
+    void probeAuthInput(SDK::Packet* pkt);
+    void resetProbe();
     template<typename... Args>
     void diag(std::string_view fmt, Args&&... args); // defined in the .cpp (only used there)
 
@@ -72,6 +79,7 @@ private:
     ValueType syncHead = BoolValue(true);
     ValueType notifyOnSave = BoolValue(true);
     ValueType diagnostics = BoolValue(false);
+    ValueType packetProbe = BoolValue(false);
 
     // --- state (main thread only, except where noted)
     float savedYaw = 0.f;
@@ -95,4 +103,15 @@ private:
     Clock::time_point lastCrosshairLog {};
     Clock::time_point overrideStart {};
     bool diagOffThreadWarned = false;
+
+    // Packet probe (read-only): finds which 4-byte offsets of the outgoing PLAYER_AUTH_INPUT packet object
+    // hold the local player's yaw / pitch. Main thread only.
+    static constexpr size_t kProbeFloats = 128; // scans the first 0x200 bytes
+    static constexpr int kProbeMaxSamples = 40;
+    std::array<uint16_t, kProbeFloats> probeYawHits {};
+    std::array<uint16_t, kProbeFloats> probePitchHits {};
+    int probeYawSamples = 0;
+    int probePitchSamples = 0;
+    int probeSeen = 0;
+    bool probeDone = false;
 };
